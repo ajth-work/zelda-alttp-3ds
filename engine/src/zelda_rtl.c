@@ -34,8 +34,11 @@
 #include "dungeon.h"
 #include "config.h"
 #include "quality_of_life.h"
+#include <stdio.h>
+#include <stdlib.h>
 #ifdef __3DS__
 #include <3ds.h>
+#include "file_store.h"
 #include "platform_3ds.h"
 #include "sram_store.h"
 #include "native_menu.h"
@@ -2266,22 +2269,29 @@ void StateRecorder_Load(StateRecorder *sr, SDL_RWops *f, bool replay_mode) {
 
 void StateRecorder_ClearKeyLog(StateRecorder *sr);
 
-void StateRecorder_Save(StateRecorder* sr, SDL_RWops* rwops) {
-  Uint32 phase_start;
-  size_t write_count;
-  Sint64 tail_start_pos, tail_end_pos;
+static size_t SDLCALL SaveImageMemoryWrite(SDL_RWops *rwops,
+                                           const void *ptr,
+                                           size_t size, size_t num) {
+  if (size == 0 || num == 0) return num;
+  if (num > (size_t)-1 / size) return 0;
+  ByteArray_AppendData((ByteArray *)rwops->hidden.unknown.data1,
+                       (const uint8 *)ptr, size * num);
+  return num;
+}
+
+static bool StateRecorder_BuildSaveImage(StateRecorder *sr,
+                                         ByteArray *file_image) {
+  Uint32 serialize_start;
+  size_t prefix_size, state_start, state_size;
   bool tail_saved;
   memset(&g_save_timing, 0, sizeof(g_save_timing));
   if (Placement_GetActive() && sr->base_snapshot.size == 0)
     StateRecorder_ClearKeyLog(sr);
   g_save_timing.total_frames=sr->total_frames;
+  if (sr->log.size > UINT32_MAX) return false;
   g_save_timing.input_log_size=(uint32)sr->log.size;
   uint32 hdr[8] = { 0 };
-  ByteArray arr = { 0 };
-  phase_start=SDL_GetTicks();
-  SaveSnesState(&saveFunc, &arr);
-  g_save_timing.serialize_ms=SDL_GetTicks()-phase_start;
-  assert(sr->base_snapshot.size == 0 || sr->base_snapshot.size == arr.size);
+  serialize_start=SDL_GetTicks();
 
   hdr[0] = 1;
   hdr[1] = sr->total_frames;
@@ -2289,7 +2299,6 @@ void StateRecorder_Save(StateRecorder* sr, SDL_RWops* rwops) {
   hdr[3] = sr->last_inputs;
   hdr[4] = sr->frames_since_last;
   hdr[5] = sr->base_snapshot.size ? 1 : 0;
-  hdr[6] = (uint32)arr.size;
   // If saving while in replay mode, also need to persist
   // sr->replay_pos_last_complete and sr->replay_frame_counter
   // so the replaying can be resumed.
@@ -2297,40 +2306,68 @@ void StateRecorder_Save(StateRecorder* sr, SDL_RWops* rwops) {
     hdr[5] |= sr->replay_pos_last_complete << 1;
     hdr[7] = sr->replay_frame_counter;
   }
-  phase_start=SDL_GetTicks();
-  write_count=SDL_RWwrite(rwops, hdr, sizeof(hdr), 1);
-  g_save_timing.header_ms=SDL_GetTicks()-phase_start;
-  g_save_timing.header_bytes=(uint64)write_count*sizeof(hdr);
-  phase_start=SDL_GetTicks();
-  write_count=SDL_RWwrite(rwops, sr->log.data, hdr[2], 1);
-  g_save_timing.input_log_ms=SDL_GetTicks()-phase_start;
-  g_save_timing.input_log_bytes=(uint64)write_count*hdr[2];
-  phase_start=SDL_GetTicks();
-  write_count=SDL_RWwrite(rwops, sr->base_snapshot.data, sr->base_snapshot.size, 1);
-  g_save_timing.base_snapshot_ms=SDL_GetTicks()-phase_start;
-  g_save_timing.base_snapshot_bytes=(uint64)write_count*sr->base_snapshot.size;
-  phase_start=SDL_GetTicks();
-  write_count=SDL_RWwrite(rwops, arr.data, arr.size, 1);
-  g_save_timing.state_array_ms=SDL_GetTicks()-phase_start;
-  g_save_timing.state_array_bytes=(uint64)write_count*arr.size;
 
-  tail_start_pos=SDL_RWtell(rwops);
-  phase_start=SDL_GetTicks();
-  tail_saved=RandoSnapshotTail_SaveRW(rwops);
-  g_save_timing.randomizer_tail_ms=SDL_GetTicks()-phase_start;
-  tail_end_pos=SDL_RWtell(rwops);
-  if(tail_start_pos>=0&&tail_end_pos>=tail_start_pos)
-    g_save_timing.randomizer_tail_bytes=(uint64)(tail_end_pos-tail_start_pos);
-  if (!tail_saved)
+  prefix_size=sizeof(hdr);
+  if (sr->log.size > (size_t)-1 - prefix_size) {
+    return false;
+  }
+  prefix_size += sr->log.size;
+  if (sr->base_snapshot.size > (size_t)-1 - prefix_size) {
+    return false;
+  }
+  prefix_size += sr->base_snapshot.size;
+  ByteArray_Resize(file_image, prefix_size);
+  uint8 *out = file_image->data;
+  memcpy(out, hdr, sizeof(hdr));
+  out += sizeof(hdr);
+  if (sr->log.size) {
+    memcpy(out, sr->log.data, sr->log.size);
+    out += sr->log.size;
+  }
+  if (sr->base_snapshot.size) {
+    memcpy(out, sr->base_snapshot.data, sr->base_snapshot.size);
+    out += sr->base_snapshot.size;
+  }
+  state_start=(size_t)(out-file_image->data);
+  SaveSnesState(&saveFunc, file_image);
+  state_size=file_image->size-state_start;
+  if (state_size > UINT32_MAX) return false;
+  assert(sr->base_snapshot.size == 0 || sr->base_snapshot.size == state_size);
+  hdr[6]=(uint32)state_size;
+  memcpy(file_image->data, hdr, sizeof(hdr));
+
+  g_save_timing.header_bytes=sizeof(hdr);
+  g_save_timing.input_log_bytes=sr->log.size;
+  g_save_timing.base_snapshot_bytes=sr->base_snapshot.size;
+  g_save_timing.state_array_bytes=state_size;
+
+  // The write phases now become one complete in-memory image. The fields are
+  // kept at zero for timing compatibility; their byte fields still describe
+  // the unchanged on-disk components.
+  SDL_RWops *tail_rwops=SDL_AllocRW();
+  if (!tail_rwops) {
+    return false;
+  }
+  memset(tail_rwops, 0, sizeof(*tail_rwops));
+  tail_rwops->write=SaveImageMemoryWrite;
+  tail_rwops->type=SDL_RWOPS_UNKNOWN;
+  tail_rwops->hidden.unknown.data1=file_image;
+  size_t tail_start_size=file_image->size;
+  tail_saved=RandoSnapshotTail_SaveRW(tail_rwops);
+  SDL_FreeRW(tail_rwops);
+  g_save_timing.randomizer_tail_bytes=file_image->size-tail_start_size;
+  if (!tail_saved) {
     fprintf(stderr, "Unable to append randomizer snapshot metadata\n");
+    g_save_timing.serialize_ms=SDL_GetTicks()-serialize_start;
+    return false;
+  }
   if(g_test_scenario_active) {
     uint8 footer[kTestFooterSize];TestFooterEncode(footer);
-    phase_start=SDL_GetTicks();
-    write_count=SDL_RWwrite(rwops,footer,1,sizeof(footer));
-    g_save_timing.footer_ms=SDL_GetTicks()-phase_start;
-    g_save_timing.footer_bytes=(uint64)write_count;
+    ByteArray_AppendData(file_image, footer, sizeof(footer));
+    g_save_timing.footer_bytes=sizeof(footer);
   }
-  ByteArray_Destroy(&arr);
+  g_save_timing.serialize_ms=SDL_GetTicks()-serialize_start;
+  return true;
 }
 
 typedef struct ZeldaDumpPayloadHeader {
@@ -2788,14 +2825,70 @@ static void SaveTimingLogLine(const char *line) {
   printf("%s", line);
 }
 
+static bool StateRecorder_WriteSaveImage(const char *path,
+                                         const ByteArray *file_image,
+                                         Uint32 *open_ms, Uint32 *close_ms,
+                                         bool *opened) {
+  *open_ms=0;
+  *close_ms=0;
+  *opened=false;
+#ifdef __3DS__
+  char temporary[640];
+  Uint32 open_start=SDL_GetTicks();
+  if (!FileStore_Path(temporary, sizeof(temporary), path, ".tmp") ||
+      !FileStore_Recover(path)) {
+    *open_ms=SDL_GetTicks()-open_start;
+    return false;
+  }
+  FILE *file=fopen(temporary, "wb");
+  *open_ms=SDL_GetTicks()-open_start;
+  if (!file) return false;
+  *opened=true;
+
+  // The usual aj saves fit in one fully-buffered libc write. Keep this buffer
+  // bounded if a long input log makes a future save much larger.
+  size_t buffer_size=file_image->size;
+  if (buffer_size > 512u * 1024u) buffer_size=512u * 1024u;
+  char *stdio_buffer=NULL;
+  if (buffer_size > BUFSIZ) {
+    stdio_buffer=(char *)malloc(buffer_size);
+    if (stdio_buffer && setvbuf(file, stdio_buffer, _IOFBF, buffer_size) != 0) {
+      free(stdio_buffer);
+      stdio_buffer=NULL;
+    }
+  }
+
+  bool ok=fwrite(file_image->data, 1, file_image->size, file) == file_image->size;
+  Uint32 close_start=SDL_GetTicks();
+  if (fflush(file) != 0) ok=false;
+  if (fclose(file) != 0) ok=false;
+  if (ok) ok=FileStore_Commit(temporary, path);
+  *close_ms=SDL_GetTicks()-close_start;
+  free(stdio_buffer);
+  if (!ok) remove(temporary);
+  return ok;
+#else
+  Uint32 open_start=SDL_GetTicks();
+  SDL_RWops *rwops=SDL_RWFromFileInExternal(path, "wb");
+  *open_ms=SDL_GetTicks()-open_start;
+  if (!rwops) return false;
+  *opened=true;
+  bool ok=SDL_RWwrite(rwops, file_image->data, file_image->size, 1) == 1;
+  Uint32 close_start=SDL_GetTicks();
+  if (SDL_RWclose(rwops) != 0) ok=false;
+  *close_ms=SDL_GetTicks()-close_start;
+  return ok;
+#endif
+}
+
 void SaveLoadSlot(int cmd, int which) {
   char name[128];
   char path[256];
   SDL_RWops* rwops;
   const char *operation=cmd==kSaveLoad_Save?"save":cmd==kSaveLoad_Load?"load":"replay";
   Uint32 total_start=SDL_GetTicks();
-  Uint32 open_start=SDL_GetTicks();
-  Uint32 open_ms;
+  Uint32 open_start;
+  Uint32 open_ms=0;
   Uint32 close_start;
   Uint32 close_ms=0;
   Uint32 total_ms;
@@ -2812,7 +2905,47 @@ void SaveLoadSlot(int cmd, int which) {
   }
 
   ZeldaFormatSavePath(name, path, sizeof(path));
-  rwops = SDL_RWFromFileInExternal(path, cmd != kSaveLoad_Save ? "rb" : "wb");
+
+  if (cmd == kSaveLoad_Save) {
+    ByteArray file_image={0};
+    bool opened=false;
+    bool built=StateRecorder_BuildSaveImage(&state_recorder, &file_image);
+    bool saved=built;
+    if (built) {
+      printf("*** Saving slot %d\n", which);
+      saved=StateRecorder_WriteSaveImage(path, &file_image, &open_ms,
+                                         &close_ms, &opened);
+    }
+    total_ms=SDL_GetTicks()-total_start;
+    uint64 file_bytes=saved?(uint64)file_image.size:0;
+    snprintf(timing_line, sizeof(timing_line),
+             "op=save slot=%d open_ms=%u serialize_ms=%u write_header_ms=%u write_header_bytes=%llu write_input_log_ms=%u write_input_log_bytes=%llu write_base_snapshot_ms=%u write_base_snapshot_bytes=%llu write_state_array_ms=%u write_state_array_bytes=%llu write_randomizer_tail_ms=%u write_randomizer_tail_bytes=%llu write_footer_ms=%u write_footer_bytes=%llu close_ms=%u total_ms=%u total_frames=%u input_log_size=%u file_bytes=%llu\n",
+             which, open_ms, g_save_timing.serialize_ms,
+             g_save_timing.header_ms, (unsigned long long)g_save_timing.header_bytes,
+             g_save_timing.input_log_ms, (unsigned long long)g_save_timing.input_log_bytes,
+             g_save_timing.base_snapshot_ms, (unsigned long long)g_save_timing.base_snapshot_bytes,
+             g_save_timing.state_array_ms, (unsigned long long)g_save_timing.state_array_bytes,
+             g_save_timing.randomizer_tail_ms, (unsigned long long)g_save_timing.randomizer_tail_bytes,
+             g_save_timing.footer_ms, (unsigned long long)g_save_timing.footer_bytes,
+             close_ms, total_ms, g_save_timing.total_frames, g_save_timing.input_log_size,
+             (unsigned long long)file_bytes);
+    SaveTimingLogLine(timing_line);
+    ByteArray_Destroy(&file_image);
+    if (!built)
+      fprintf(stderr, "Unable to serialize save state slot %d\n", which);
+    else if (!saved)
+      fprintf(stderr, "Unable to save state slot %d%s\n", which,
+              opened ? " (write or replace failed)" : " (open failed)");
+    return;
+  }
+
+  open_start=SDL_GetTicks();
+#ifdef __3DS__
+  rwops = FileStore_Recover(path)
+      ? SDL_RWFromFileInExternal(path, "rb") : NULL;
+#else
+  rwops = SDL_RWFromFileInExternal(path, "rb");
+#endif
   open_ms=SDL_GetTicks()-open_start;
   if(!rwops) {
     total_ms=SDL_GetTicks()-total_start;
@@ -2824,44 +2957,19 @@ void SaveLoadSlot(int cmd, int which) {
   }
   if (rwops) {
     printf("*** %s slot %d\n",
-           cmd == kSaveLoad_Save ? "Saving" : cmd == kSaveLoad_Load ? "Loading" : "Replaying", which);
-
-    if (cmd != kSaveLoad_Save) {
-      StateRecorder_Load(&state_recorder, rwops, cmd == kSaveLoad_Replay);
-      file_bytes_read=g_load_file_bytes;
-      load_ms=g_load_timing_ms;
-    } else {
-      StateRecorder_Save(&state_recorder, rwops);
-    }
+           cmd == kSaveLoad_Load ? "Loading" : "Replaying", which);
+    StateRecorder_Load(&state_recorder, rwops, cmd == kSaveLoad_Replay);
+    file_bytes_read=g_load_file_bytes;
+    load_ms=g_load_timing_ms;
 
     close_start=SDL_GetTicks();
     SDL_RWclose(rwops);
     close_ms=SDL_GetTicks()-close_start;
     total_ms=SDL_GetTicks()-total_start;
-    if(cmd==kSaveLoad_Save) {
-      uint64 file_bytes=g_save_timing.header_bytes+
-        g_save_timing.input_log_bytes+
-        g_save_timing.base_snapshot_bytes+
-        g_save_timing.state_array_bytes+
-        g_save_timing.randomizer_tail_bytes+
-        g_save_timing.footer_bytes;
-      snprintf(timing_line, sizeof(timing_line),
-               "op=save slot=%d open_ms=%u serialize_ms=%u write_header_ms=%u write_header_bytes=%llu write_input_log_ms=%u write_input_log_bytes=%llu write_base_snapshot_ms=%u write_base_snapshot_bytes=%llu write_state_array_ms=%u write_state_array_bytes=%llu write_randomizer_tail_ms=%u write_randomizer_tail_bytes=%llu write_footer_ms=%u write_footer_bytes=%llu close_ms=%u total_ms=%u total_frames=%u input_log_size=%u file_bytes=%llu\n",
-               which, open_ms, g_save_timing.serialize_ms,
-               g_save_timing.header_ms, (unsigned long long)g_save_timing.header_bytes,
-               g_save_timing.input_log_ms, (unsigned long long)g_save_timing.input_log_bytes,
-               g_save_timing.base_snapshot_ms, (unsigned long long)g_save_timing.base_snapshot_bytes,
-               g_save_timing.state_array_ms, (unsigned long long)g_save_timing.state_array_bytes,
-               g_save_timing.randomizer_tail_ms, (unsigned long long)g_save_timing.randomizer_tail_bytes,
-               g_save_timing.footer_ms, (unsigned long long)g_save_timing.footer_bytes,
-               close_ms, total_ms, g_save_timing.total_frames, g_save_timing.input_log_size,
-               (unsigned long long)file_bytes);
-    } else {
-      snprintf(timing_line, sizeof(timing_line),
-               "op=%s slot=%d open_ms=%u load_ms=%u close_ms=%u total_ms=%u file_bytes_read=%llu\n",
-               operation, which, open_ms, load_ms, close_ms, total_ms,
-               (unsigned long long)file_bytes_read);
-    }
+    snprintf(timing_line, sizeof(timing_line),
+             "op=%s slot=%d open_ms=%u load_ms=%u close_ms=%u total_ms=%u file_bytes_read=%llu\n",
+             operation, which, open_ms, load_ms, close_ms, total_ms,
+             (unsigned long long)file_bytes_read);
     SaveTimingLogLine(timing_line);
 #ifdef __3DS__
     // Older builds wrote slot 0 even in naming/credits. Recover those boots

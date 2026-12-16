@@ -59,7 +59,10 @@ cmake \
 rm -f "${GAME_BUILD}"/*.3dsx
 cmake --build "${GAME_BUILD}" --parallel
 python3 "${ROOT}/scripts/check-3dsx.py" "${GAME_BUILD}/zelda3-3ds.3dsx"
-VERSION="$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' "${GAME_BUILD}/CMakeCache.txt")"
+VERSION="$(sed -n 's/^ZELDA3_VERSION_LABEL:STRING=//p' "${GAME_BUILD}/CMakeCache.txt")"
+if [[ -z "${VERSION}" ]]; then
+  VERSION="$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' "${GAME_BUILD}/CMakeCache.txt")"
+fi
 if [[ -z "${VERSION}" ]]; then
   printf 'Cannot read the configured game version.\n' >&2
   exit 1
